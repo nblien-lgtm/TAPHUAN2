@@ -123,13 +123,21 @@
                         <p class="text-sm text-slate-500 mt-0.5">Cấu trúc: 24 câu Trắc nghiệm (6.0đ) + 4 câu Đúng/Sai [2 câu chung + 2 câu phân hóa CS/ICT] (4.0đ).</p>
                     </div>
                     <div class="flex flex-wrap gap-2.5">
+                        <button onclick="openAiGeneratorModal()" class="bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm hover:shadow transition flex items-center gap-2">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i>
+                            <span>Ra đề bằng AI (Gemini)</span>
+                        </button>
                         <button onclick="generateRandomExam()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm hover:shadow transition flex items-center gap-2">
                             <i class="fa-solid fa-shuffle"></i>
-                            <span>Tạo đề ngẫu nhiên mới</span>
+                            <span>Trộn đề từ NH</span>
                         </button>
                         <button onclick="openAddQuestionModal()" class="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm hover:shadow transition flex items-center gap-2">
                             <i class="fa-solid fa-plus"></i>
                             <span>Thêm câu hỏi vào NH</span>
+                        </button>
+                        <button onclick="pushExamToFirebase()" class="bg-sky-600 hover:bg-sky-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm hover:shadow transition flex items-center gap-2">
+                            <i class="fa-solid fa-cloud-arrow-up"></i>
+                            <span>Phát đề lên Cloud</span>
                         </button>
                         <button onclick="exportToWord()" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold shadow-sm hover:shadow transition flex items-center gap-2">
                             <i class="fa-solid fa-file-word"></i>
@@ -443,7 +451,14 @@
                     </h2>
                     <p class="text-sm text-slate-500 mt-0.5">Dữ liệu được lưu trữ tự động trên trình duyệt. Giáo viên có thể xuất báo cáo CSV/Excel hoặc cấu hình đồng bộ Cloud.</p>
                 </div>
-                <div class="flex flex-wrap gap-2.5">
+                <div class="flex flex-wrap items-center gap-2.5">
+                    <span id="cloud-status-badge" class="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-500 border border-slate-200">
+                        <i class="fa-solid fa-hard-drive mr-1"></i> Lưu cục bộ (Offline)
+                    </span>
+                    <button onclick="syncSubmissionsFromFirebase(true)" class="bg-sky-600 hover:bg-sky-700 text-white px-3.5 py-2 rounded-xl text-sm font-semibold shadow-sm transition flex items-center gap-2">
+                        <i class="fa-solid fa-rotate"></i>
+                        <span>Tải bài từ Cloud</span>
+                    </button>
                     <button onclick="openCloudConfigModal()" class="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3.5 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 border border-slate-300">
                         <i class="fa-solid fa-cloud-arrow-up text-sky-600"></i>
                         <span>Cấu hình Firebase Cloud</span>
@@ -1111,11 +1126,24 @@
         // =====================================================================
         // INITIALIZATION
         // =====================================================================
-        window.onload = function () {
+        window.onload = async function () {
+            const urlParams = new URLSearchParams(window.location.search);
+            const fbParam = urlParams.get('fb');
+            if (fbParam) {
+                localStorage.setItem('thpt2025_firebase_url', fbParam.trim().replace(/\/+$/, ''));
+            }
+
+            updateCloudStatusUI();
             saveQuestionBank();
-            generateRandomExam(false); // Tạo đề chuẩn 24 + 4 câu ngay khi mở trang
+
+            const loadedFromCloud = await pullExamFromFirebase();
+            if (!loadedFromCloud) {
+                generateRandomExam(false); // Tạo đề chuẩn 24 + 4 câu ngay khi mở trang
+            }
+
             updateSubmissionsBadge();
             renderSubmissionsTable();
+            syncSubmissionsFromFirebase(false);
         };
 
         function saveQuestionBank() {
@@ -2060,6 +2088,13 @@
             submissions.unshift(record);
             saveSubmissions();
 
+            // Gửi kết quả lên Firebase Cloud (nếu đã cấu hình)
+            pushSubmissionToFirebase(record).then(synced => {
+                if (synced) {
+                    showToast('Đã đồng bộ bài làm lên máy chủ Firebase của giáo viên!', 'info');
+                }
+            });
+
             // Hiển thị màn hình kết quả
             renderExamResultScreen(record);
             showToast(`Nộp bài thành công! Tổng điểm của bạn: ${totalScore.toFixed(2)} điểm`, 'success');
@@ -2286,39 +2321,481 @@
             openModal('Xác nhận Xóa lịch sử', body, footer);
         }
 
-        function clearAllSubmissions() {
+        async function clearAllSubmissions() {
             submissions = [];
             saveSubmissions();
+            const baseUrl = getFirebaseBaseUrl();
+            if (baseUrl) {
+                try {
+                    await fetch(`${baseUrl}/submissions.json`, { method: 'DELETE' });
+                } catch (e) {
+                    console.error('Lỗi xóa trên Firebase:', e);
+                }
+            }
             closeModal();
             showToast('Đã xóa sạch lịch sử nộp bài.', 'info');
         }
 
+        // =====================================================================
+        // FIREBASE REALTIME DATABASE INTEGRATION (REST API)
+        // =====================================================================
+        function getFirebaseBaseUrl() {
+            const raw = localStorage.getItem('thpt2025_firebase_url') || '';
+            return raw.trim().replace(/\/+$/, '');
+        }
+
+        function updateCloudStatusUI() {
+            const badge = document.getElementById('cloud-status-badge');
+            if (!badge) return;
+            const url = getFirebaseBaseUrl();
+            if (url) {
+                badge.className = 'text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200';
+                badge.innerHTML = `<i class="fa-solid fa-cloud-check mr-1"></i> Đã kết nối Firebase`;
+            } else {
+                badge.className = 'text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-500 border border-slate-200';
+                badge.innerHTML = `<i class="fa-solid fa-hard-drive mr-1"></i> Lưu cục bộ (Offline)`;
+            }
+        }
+
+        async function pushSubmissionToFirebase(record) {
+            const baseUrl = getFirebaseBaseUrl();
+            if (!baseUrl) return false;
+
+            try {
+                const res = await fetch(`${baseUrl}/submissions/${record.id}.json`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(record)
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                return true;
+            } catch (err) {
+                console.error('Lỗi gửi bài lên Firebase:', err);
+                showToast('Không thể đồng bộ lên Firebase (kiểm tra mạng hoặc Rules). Bài đã lưu trên máy!', 'warning');
+                return false;
+            }
+        }
+
+        async function syncSubmissionsFromFirebase(notify = false) {
+            const baseUrl = getFirebaseBaseUrl();
+            if (!baseUrl) {
+                if (notify) showToast('Chưa cấu hình URL Firebase Database!', 'warning');
+                return;
+            }
+
+            try {
+                if (notify) showToast('Đang tải dữ liệu từ Firebase...', 'info');
+                const res = await fetch(`${baseUrl}/submissions.json`);
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+
+                const data = await res.json();
+                if (!data) {
+                    if (notify) showToast('Trên Firebase chưa có bài nộp nào.', 'info');
+                    return;
+                }
+
+                const cloudList = Object.values(data).sort((a, b) => {
+                    const timeA = Number(String(a.id).replace('sub_', '')) || 0;
+                    const timeB = Number(String(b.id).replace('sub_', '')) || 0;
+                    return timeB - timeA;
+                });
+
+                const localReal = submissions.filter(s => !s.isSample);
+                const mergedMap = new Map();
+                [...cloudList, ...localReal].forEach(item => mergedMap.set(item.id, item));
+
+                submissions = Array.from(mergedMap.values());
+                saveSubmissions();
+                if (notify) showToast(`Đã đồng bộ ${cloudList.length} bài nộp từ Firebase!`, 'success');
+            } catch (err) {
+                console.error('Lỗi tải dữ liệu từ Firebase:', err);
+                if (notify) showToast('Lỗi kết nối Firebase! Hãy kiểm tra lại URL hoặc quyền đọc/ghi.', 'error');
+            }
+        }
+
+        async function pushExamToFirebase() {
+            const baseUrl = getFirebaseBaseUrl();
+            if (!baseUrl) {
+                openCloudConfigModal();
+                showToast('Vui lòng nhập URL Firebase trước khi phát đề!', 'warning');
+                return;
+            }
+
+            const payload = {
+                meta: {
+                    org: document.getElementById('meta-org').value,
+                    title: document.getElementById('meta-title').value,
+                    code: document.getElementById('meta-code').value
+                },
+                exam: currentExam,
+                updatedAt: new Date().toLocaleString('vi-VN')
+            };
+
+            try {
+                const res = await fetch(`${baseUrl}/active_exam.json`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                showToast(`Đã phát đề Mã ${payload.meta.code} lên Firebase Cloud!`, 'success');
+            } catch (err) {
+                showToast('Lỗi khi phát đề lên Firebase: ' + err.message, 'error');
+            }
+        }
+
+        async function pullExamFromFirebase() {
+            const baseUrl = getFirebaseBaseUrl();
+            if (!baseUrl) return false;
+
+            try {
+                const res = await fetch(`${baseUrl}/active_exam.json`);
+                if (!res.ok) return false;
+                const data = await res.json();
+                if (data && data.exam && data.exam.part1) {
+                    currentExam = data.exam;
+                    if (data.meta) {
+                        document.getElementById('meta-org').value = data.meta.org || '';
+                        document.getElementById('meta-title').value = data.meta.title || '';
+                        document.getElementById('meta-code').value = data.meta.code || '';
+                    }
+                    renderExamPreview();
+                    return true;
+                }
+            } catch (err) {
+                console.warn('Không tải được đề từ Cloud, dùng đề mặc định:', err);
+            }
+            return false;
+        }
+
         function openCloudConfigModal() {
-            const savedUrl = localStorage.getItem('thpt2025_firebase_url') || '';
+            const savedUrl = getFirebaseBaseUrl();
+            const shareLink = savedUrl ? `${window.location.origin}${window.location.pathname}?fb=${encodeURIComponent(savedUrl)}` : '';
             const body = `
                 <div class="space-y-3">
-                    <p class="text-sm text-slate-600">Khi triển khai file <code>index.html</code> lên <strong>GitHub Pages</strong>, mặc định kết quả thi lưu trên trình duyệt của từng thí sinh (LocalStorage). Nếu giáo viên muốn thu bài tập trung từ nhiều máy học sinh khác nhau, hãy dán URL của <strong>Firebase Realtime Database</strong> vào bên dưới:</p>
+                    <p class="text-sm text-slate-600">Dán đường dẫn <strong>Firebase Realtime Database URL</strong> để đồng bộ đề thi và thu bài tập trung từ tất cả học sinh:</p>
                     <div>
-                        <label class="block text-xs font-bold text-slate-700 mb-1">Firebase Realtime Database URL (Tùy chọn):</label>
-                        <input type="url" id="firebase-db-url" value="${escapeAttr(savedUrl)}" placeholder="https://your-project-default-rtdb.firebaseio.com" class="w-full p-2.5 border border-slate-300 rounded-xl text-sm font-mono">
+                        <label class="block text-xs font-bold text-slate-700 mb-1">Firebase Realtime Database URL:</label>
+                        <div class="flex gap-2">
+                            <input type="url" id="firebase-db-url" value="${escapeAttr(savedUrl)}" placeholder="https://your-project-default-rtdb.firebaseio.com" class="flex-1 p-2.5 border border-slate-300 rounded-xl text-sm font-mono">
+                            <button type="button" onclick="testFirebaseConnection()" class="px-3 py-2 bg-sky-100 hover:bg-sky-200 text-sky-800 rounded-xl text-xs font-bold whitespace-nowrap">
+                                <i class="fa-solid fa-plug-circle-check mr-1"></i> Kiểm tra
+                            </button>
+                        </div>
+                        <div id="firebase-test-result" class="text-xs mt-1.5 font-medium"></div>
                     </div>
-                    <div class="bg-blue-50 p-3 rounded-xl text-xs text-blue-800">
-                        <strong>Mẹo nhanh:</strong> Tạo dự án miễn phí tại <em>console.firebase.google.com</em> → Realtime Database → Chế độ Test Mode → Copy đường dẫn URL dán vào đây.
+                    ${shareLink ? `
+                    <div class="bg-emerald-50 border border-emerald-200 p-3 rounded-xl text-xs text-emerald-900 space-y-1">
+                        <div class="font-bold">Link thi nhanh cho học sinh (đã gắn sẵn cấu hình):</div>
+                        <input type="text" readonly value="${escapeAttr(shareLink)}" onclick="this.select()" class="w-full p-1.5 bg-white border border-emerald-300 rounded font-mono text-[11px]">
+                    </div>` : ''}
+                    <div class="bg-blue-50 p-3 rounded-xl text-xs text-blue-800 space-y-1">
+                        <div><strong>Hướng dẫn cấu hình nhanh:</strong></div>
+                        <div>1. Vào <em>console.firebase.google.com</em> → Tạo Project → <strong>Realtime Database</strong>.</div>
+                        <div>2. Vào tab <strong>Rules</strong>, đặt <code>".read": true, ".write": true</code> rồi bấm <strong>Publish</strong>.</div>
+                        <div>3. Copy đường dẫn URL dán vào ô trên và bấm <strong>Lưu & Đồng bộ ngay</strong>.</div>
                     </div>
                 </div>
             `;
             const footer = `
                 <button onclick="closeModal()" class="px-4 py-2 bg-slate-200 rounded-xl text-sm font-semibold">Đóng</button>
-                <button onclick="saveCloudConfig()" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold">Lưu cấu hình</button>
+                <button onclick="saveCloudConfig()" class="px-4 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold">Lưu & Đồng bộ ngay</button>
             `;
-            openModal('Cấu hình Đồng bộ Đám mây (GitHub Pages)', body, footer);
+            openModal('Cấu hình Đồng bộ Đám mây (Firebase)', body, footer);
         }
 
-        function saveCloudConfig() {
-            const url = document.getElementById('firebase-db-url').value.trim();
+        async function testFirebaseConnection() {
+            const inputUrl = document.getElementById('firebase-db-url').value.trim().replace(/\/+$/, '');
+            const statusEl = document.getElementById('firebase-test-result');
+            if (!inputUrl) {
+                statusEl.className = 'text-xs mt-1.5 font-medium text-amber-600';
+                statusEl.textContent = 'Vui lòng nhập URL trước khi kiểm tra.';
+                return;
+            }
+
+            statusEl.className = 'text-xs mt-1.5 font-medium text-slate-500';
+            statusEl.textContent = 'Đang kiểm tra kết nối...';
+
+            try {
+                const res = await fetch(`${inputUrl}/.json?shallow=true`);
+                if (res.ok) {
+                    statusEl.className = 'text-xs mt-1.5 font-bold text-emerald-600';
+                    statusEl.innerHTML = '<i class="fa-solid fa-circle-check"></i> Kết nối thành công! Database sẵn sàng hoạt động.';
+                } else {
+                    statusEl.className = 'text-xs mt-1.5 font-bold text-rose-600';
+                    statusEl.innerHTML = `<i class="fa-solid fa-circle-xmark"></i> Lỗi HTTP ${res.status}: Hãy kiểm tra lại Rules (.read/.write = true) hoặc URL.`;
+                }
+            } catch (err) {
+                statusEl.className = 'text-xs mt-1.5 font-bold text-rose-600';
+                statusEl.innerHTML = '<i class="fa-solid fa-circle-xmark"></i> Không thể truy cập URL này. Vui lòng kiểm tra định dạng đường dẫn.';
+            }
+        }
+
+        async function saveCloudConfig() {
+            const url = document.getElementById('firebase-db-url').value.trim().replace(/\/+$/, '');
             localStorage.setItem('thpt2025_firebase_url', url);
+            updateCloudStatusUI();
             closeModal();
-            showToast(url ? 'Đã lưu cấu hình Firebase Database!' : 'Đã chuyển về chế độ lưu cục bộ (LocalStorage).', 'success');
+
+            if (url) {
+                showToast('Đã lưu cấu hình Firebase! Đang đồng bộ dữ liệu...', 'success');
+                await pullExamFromFirebase();
+                await syncSubmissionsFromFirebase(true);
+            } else {
+                showToast('Đã chuyển về chế độ lưu cục bộ (LocalStorage).', 'info');
+            }
+        }
+
+        // =====================================================================
+        // GEMINI AI EXAM & QUESTION GENERATOR (REST API)
+        // =====================================================================
+        function getGeminiApiKey() {
+            return (localStorage.getItem('thpt2025_gemini_apikey') || '').trim();
+        }
+
+        function openAiGeneratorModal() {
+            const savedKey = getGeminiApiKey();
+            const body = `
+                <div class="space-y-4">
+                    <div class="bg-purple-50 border border-purple-200 p-3.5 rounded-xl text-xs text-purple-900 space-y-1">
+                        <div class="font-bold text-sm flex items-center gap-1.5">
+                            <i class="fa-solid fa-sparkles text-purple-600"></i>
+                            <span>Trợ lý AI Sinh Đề Thi Tin Học THPT 2025</span>
+                        </div>
+                        <p>Nhập <strong>Gemini API Key</strong> (lấy miễn phí tại <em>aistudio.google.com</em>) để AI tự động biên soạn câu hỏi mới chuẩn cấu trúc Bộ GD&ĐT 2025, tự động lưu vào Ngân hàng câu hỏi và cập nhật ngay lên đề thi.</p>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-700 mb-1">Gemini API Key <span class="text-red-500">*</span></label>
+                        <div class="flex gap-2">
+                            <input type="password" id="gemini-api-key" value="${escapeAttr(savedKey)}" placeholder="AIzaSy..." class="flex-1 p-2.5 border border-slate-300 rounded-xl text-sm font-mono">
+                            <button type="button" onclick="toggleApiKeyVisibility()" class="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold">
+                                <i class="fa-solid fa-eye"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label class="block text-xs font-bold text-slate-700 mb-1">Chế độ tạo câu hỏi</label>
+                            <select id="ai-gen-mode" class="w-full p-2.5 border border-slate-300 rounded-xl text-sm bg-white font-medium">
+                                <option value="FULL_EXAM">Tạo trọn bộ 1 Đề mới (24 câu I + 6 câu II)</option>
+                                <option value="PART1_BATCH">Sinh thêm 12 câu Trắc nghiệm (Phần I)</option>
+                                <option value="PART2_BATCH">Sinh thêm 4 câu Đúng/Sai (Chung + CS + ICT)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold text-slate-700 mb-1">Mức độ phân hóa</label>
+                            <select id="ai-gen-level" class="w-full p-2.5 border border-slate-300 rounded-xl text-sm bg-white font-medium">
+                                <option value="Chuẩn đề minh họa Bộ GD&ĐT 2025 (40% Nhận biết, 30% Thông hiểu, 30% Vận dụng)">Chuẩn đề minh họa 2025 (Cân bằng)</option>
+                                <option value="Cơ bản, bám sát kiến thức trọng tâm SGK Tin học 12">Ôn tập cơ bản (Nhận biết - Thông hiểu)</option>
+                                <option value="Nâng cao, nhiều tình huống thực tế và mã nguồn Python/SQL">Vận dụng cao (Phân loại 8+ / 9+)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-700 mb-1">Chủ đề trọng tâm / Yêu cầu thêm (Tùy chọn)</label>
+                        <textarea id="ai-gen-topic" rows="2" placeholder="VD: Tập trung vào Trí tuệ nhân tạo tạo sinh, định dạng CSS Box Model, thuật toán sắp xếp Python và truy vấn SQL JOIN..." class="w-full p-2.5 border border-slate-300 rounded-xl text-sm"></textarea>
+                    </div>
+
+                    <div id="ai-gen-status" class="hidden p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-medium flex items-center gap-2.5">
+                        <i class="fa-solid fa-spinner fa-spin text-base text-indigo-600"></i>
+                        <span id="ai-gen-status-text">Đang kết nối Gemini AI để biên soạn câu hỏi...</span>
+                    </div>
+                </div>
+            `;
+            const footer = `
+                <button onclick="closeModal()" id="ai-btn-cancel" class="px-4 py-2 bg-slate-200 rounded-xl text-sm font-semibold">Đóng</button>
+                <button onclick="runGeminiExamGenerator()" id="ai-btn-submit" class="px-5 py-2 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white rounded-xl text-sm font-bold flex items-center gap-2">
+                    <i class="fa-solid fa-wand-magic-sparkles"></i>
+                    <span>Bắt đầu sinh đề AI</span>
+                </button>
+            `;
+            openModal('Tạo Đề Thi Tự Động Với Gemini AI', body, footer);
+        }
+
+        function toggleApiKeyVisibility() {
+            const input = document.getElementById('gemini-api-key');
+            input.type = input.type === 'password' ? 'text' : 'password';
+        }
+
+        async function runGeminiExamGenerator() {
+            const apiKey = document.getElementById('gemini-api-key').value.trim();
+            if (!apiKey) {
+                showToast('Vui lòng nhập Gemini API Key!', 'error');
+                return;
+            }
+            localStorage.setItem('thpt2025_gemini_apikey', apiKey);
+
+            const mode = document.getElementById('ai-gen-mode').value;
+            const level = document.getElementById('ai-gen-level').value;
+            const customTopic = document.getElementById('ai-gen-topic').value.trim();
+
+            const statusBox = document.getElementById('ai-gen-status');
+            const statusText = document.getElementById('ai-gen-status-text');
+            const submitBtn = document.getElementById('ai-btn-submit');
+            const cancelBtn = document.getElementById('ai-btn-cancel');
+
+            statusBox.classList.remove('hidden');
+            submitBtn.disabled = true;
+            submitBtn.classList.add('opacity-60', 'cursor-not-allowed');
+            cancelBtn.disabled = true;
+
+            let countSpec = '';
+            if (mode === 'FULL_EXAM') {
+                countSpec = `- part1: đúng 24 câu hỏi trắc nghiệm 4 lựa chọn (A, B, C, D).
+- part2_common: đúng 2 câu hỏi Đúng/Sai phần chung (Mạng máy tính/An toàn thông tin và Thiết kế Web HTML/CSS).
+- part2_cs: đúng 2 câu hỏi Đúng/Sai định hướng Khoa học máy tính (Thuật toán, Python, Độ phức tạp).
+- part2_ict: đúng 2 câu hỏi Đúng/Sai định hướng Tin học ứng dụng (CSDL quan hệ, SQL, Phần mềm đồ họa/đa phương tiện).`;
+            } else if (mode === 'PART1_BATCH') {
+                countSpec = `- part1: đúng 12 câu hỏi trắc nghiệm 4 lựa chọn (A, B, C, D).
+- part2_common: mảng rỗng []
+- part2_cs: mảng rỗng []
+- part2_ict: mảng rỗng []`;
+            } else {
+                countSpec = `- part1: mảng rỗng []
+- part2_common: đúng 2 câu hỏi Đúng/Sai phần chung (Mạng máy tính & HTML/CSS).
+- part2_cs: đúng 1 câu hỏi Đúng/Sai định hướng Khoa học máy tính (Python/Thuật toán).
+- part2_ict: đúng 1 câu hỏi Đúng/Sai định hướng Tin học ứng dụng (CSDL SQL/Ứng dụng).`;
+            }
+
+            const prompt = `Bạn là chuyên gia khảo thí môn Tin học của Bộ Giáo dục và Đào tạo Việt Nam, am hiểu sâu sắc Chương trình GDPT 2018 lớp 12 và cấu trúc đề thi Tốt nghiệp THPT từ năm 2025.
+Hãy biên soạn bộ câu hỏi mới hoàn toàn (không trùng lặp) với mức độ: ${level}.
+${customTopic ? `Yêu cầu chủ đề trọng tâm: ${customTopic}` : 'Bao phủ đầy đủ các mạch kiến thức Tin học 12: Trí tuệ nhân tạo (AI), Mạng máy tính & Internet, Đạo đức số, Tạo trang web (HTML/CSS), Cơ sở dữ liệu & Hướng nghiệp.'}
+
+Số lượng cần tạo:
+${countSpec}
+
+YÊU CẦU ĐỊNH DẠNG JSON NGHIÊM NGẶT (chỉ trả về JSON thuần, không bọc trong markdown \`\`\`json):
+{
+  "part1": [
+    {
+      "topic": "Tên chủ đề",
+      "question": "Nội dung câu hỏi (nếu có thẻ HTML như <a>, <img> thì escape thành &lt;a&gt;, &lt;img&gt;)",
+      "options": ["Phương án A", "Phương án B", "Phương án C", "Phương án D"],
+      "answer": 0,
+      "explanation": "Giải thích ngắn gọn, chính xác tại sao đáp án đó đúng"
+    }
+  ],
+  "part2_common": [
+    {
+      "topic": "Tên chủ đề",
+      "stem": "Đoạn ngữ liệu tình huống thực tế hoặc đoạn mã HTML/CSS (nếu có code thì bọc trong <div class='code-snippet'>...</div> và dùng <br> xuống dòng)",
+      "statements": [
+        { "text": "Mệnh đề a)", "answer": true, "explanation": "Giải thích ý a" },
+        { "text": "Mệnh đề b)", "answer": false, "explanation": "Giải thích ý b" },
+        { "text": "Mệnh đề c)", "answer": true, "explanation": "Giải thích ý c" },
+        { "text": "Mệnh đề d)", "answer": false, "explanation": "Giải thích ý d" }
+      ]
+    }
+  ],
+  "part2_cs": [ ...cấu trúc giống part2_common, nội dung thuật toán Python/cấu trúc dữ liệu... ],
+  "part2_ict": [ ...cấu trúc giống part2_common, nội dung CSDL quan hệ/SQL/phần mềm số... ]
+}
+Lưu ý: "answer" trong part1 là số nguyên 0, 1, 2 hoặc 3 tương ứng chỉ số của options. "answer" trong statements của part2 là boolean true hoặc false.`;
+
+            const modelsToTry = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+            let generatedData = null;
+            let lastError = '';
+
+            for (const model of modelsToTry) {
+                try {
+                    statusText.textContent = `Đang gọi mô hình ${model} để biên soạn câu hỏi (có thể mất 10-25 giây)...`;
+                    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            contents: [{ parts: [{ text: prompt }] }],
+                            generationConfig: {
+                                temperature: 0.75,
+                                responseMimeType: "application/json"
+                            }
+                        })
+                    });
+
+                    const resJson = await response.json();
+                    if (!response.ok) {
+                        lastError = resJson.error?.message || `HTTP ${response.status}`;
+                        continue;
+                    }
+
+                    const rawText = resJson.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                    const cleanedJson = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+                    generatedData = JSON.parse(cleanedJson);
+                    if (generatedData) break;
+                } catch (err) {
+                    lastError = err.message;
+                }
+            }
+
+            submitBtn.disabled = false;
+            submitBtn.classList.remove('opacity-60', 'cursor-not-allowed');
+            cancelBtn.disabled = false;
+
+            if (!generatedData) {
+                statusBox.className = 'p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium';
+                statusBox.innerHTML = `<i class="fa-solid fa-circle-xmark mr-1"></i> Lỗi khi gọi Gemini API: ${escapeHTML(lastError)}`;
+                return;
+            }
+
+            // Gắn ID và lưu vào ngân hàng câu hỏi
+            const stamp = Date.now();
+            const newP1 = (generatedData.part1 || []).map((q, i) => ({
+                id: `ai_p1_${stamp}_${i}`,
+                topic: q.topic || 'Tin học 12 (AI)',
+                question: q.question,
+                options: q.options,
+                answer: Number(q.answer) || 0,
+                explanation: q.explanation || ''
+            }));
+            const newCommon = (generatedData.part2_common || []).map((q, i) => ({
+                id: `ai_p2c_${stamp}_${i}`,
+                topic: q.topic || 'Tin học 12 (AI)',
+                stem: q.stem,
+                statements: q.statements
+            }));
+            const newCS = (generatedData.part2_cs || []).map((q, i) => ({
+                id: `ai_p2cs_${stamp}_${i}`,
+                topic: q.topic || 'Khoa học máy tính (AI)',
+                stem: q.stem,
+                statements: q.statements
+            }));
+            const newICT = (generatedData.part2_ict || []).map((q, i) => ({
+                id: `ai_p2ict_${stamp}_${i}`,
+                topic: q.topic || 'Tin học ứng dụng (AI)',
+                stem: q.stem,
+                statements: q.statements
+            }));
+
+            if (newP1.length) questionBank.part1.unshift(...newP1);
+            if (newCommon.length) questionBank.part2_common.unshift(...newCommon);
+            if (newCS.length) questionBank.part2_cs.unshift(...newCS);
+            if (newICT.length) questionBank.part2_ict.unshift(...newICT);
+            saveQuestionBank();
+
+            // Cập nhật ngay vào đề thi đang xem
+            if (mode === 'FULL_EXAM' && newP1.length >= 24 && newCommon.length >= 2 && newCS.length >= 2 && newICT.length >= 2) {
+                currentExam = {
+                    part1: newP1.slice(0, 24),
+                    part2Common: newCommon.slice(0, 2),
+                    part2CS: newCS.slice(0, 2),
+                    part2ICT: newICT.slice(0, 2)
+                };
+                const randomCode = 'AI' + Math.floor(10 + Math.random() * 89);
+                document.getElementById('meta-code').value = randomCode;
+            } else {
+                // Thay thế các câu mới sinh vào đầu đề hiện tại
+                newP1.forEach((q, idx) => { if (idx < currentExam.part1.length) currentExam.part1[idx] = q; });
+                newCommon.forEach((q, idx) => { if (idx < currentExam.part2Common.length) currentExam.part2Common[idx] = q; });
+                newCS.forEach((q, idx) => { if (idx < currentExam.part2CS.length) currentExam.part2CS[idx] = q; });
+                newICT.forEach((q, idx) => { if (idx < currentExam.part2ICT.length) currentExam.part2ICT[idx] = q; });
+            }
+
+            renderExamPreview();
+            closeModal();
+            const addedTotal = newP1.length + newCommon.length + newCS.length + newICT.length;
+            showToast(`Gemini AI đã sinh thành công ${addedTotal} câu hỏi mới và cập nhật đề thi!`, 'success');
         }
 
         // Utility HTML escaping
